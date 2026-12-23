@@ -1094,6 +1094,7 @@ show_usage() {
     echo "znode enable       - Bật tự khởi động cùng hệ thống"
     echo "znode disable      - Tắt tự khởi động cùng hệ thống"
     echo "znode log          - Xem nhật ký znode"
+    echo "znode check        - Kiểm tra trang REALITY, cổng node, đồng hồ, ổ đĩa"
     echo "znode x25519       - Tạo khóa x25519"
     echo "znode generate     - Hướng dẫn enrollment Agent qua ZBoard"
     echo "znode update       - Cập nhật znode"
@@ -1174,6 +1175,7 @@ if [[ $# > 0 ]]; then
         "install") check_uninstall 0 && install 0 ;;
         "uninstall") check_install 0 && uninstall 0 ;;
         "version") check_install 0 && show_znode_version 0 ;;
+        "check") check_install 0 && /usr/local/znode/znode check ;;
         "update_shell") update_shell ;;
         *) show_usage
     esac
