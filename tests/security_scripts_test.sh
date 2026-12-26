@@ -362,6 +362,8 @@ dd if=/dev/zero of="$test_directory/runtime-geodata/geoip.dat" bs=1024 count=1 >
 dd if=/dev/zero of="$test_directory/runtime-geodata/geosite.dat" bs=1024 count=1 >/dev/null 2>&1
 printf 'old-ip\n' > "$test_directory/live-geodata/geoip.dat"
 printf 'old-site\n' > "$test_directory/live-geodata/geosite.dat"
+# znode.sh has a function of this name; the copy must not end up in it.
+install() { fail "install_runtime_geodata called the installer instead of install(1)"; }
 install_runtime_geodata "$test_directory/runtime-geodata" "$test_directory/live-geodata" \
     || fail 'rollback geodata transaction rejected valid release files'
 cmp -s "$test_directory/runtime-geodata/geoip.dat" "$test_directory/live-geodata/geoip.dat" \
@@ -499,5 +501,29 @@ MIRROR_CURL
 done
 contains "$installer" 'fetch_release_file "$checksum_url" "${archive}.dgst" direct'
 contains "$installer" 'fetch_release_file "$asset_url" "$archive" mirrors'
+
+# Two cores: the package's own Rust core, checked before it is used, and the Go
+# core as the way back.
+contains "$installer" '[[ "$(tr -d '"'[:space:]'"' < "$directory/rust/version")" == "v${last_version#v}" ]]'
+contains "$installer" 'upgrade_rust_core "$current_directory" || runtime_status=1'
+contains "$installer" 'bash "$current_directory/rust/engine.sh" arm'
+contains "$manager" '[[ -f "$script" && ! -L "$script" ]]'
+contains "$release_workflow" 'rust/engine.sh'
+for script in "$installer" "$manager"; do
+    contains "$script" 'builtin echo "$@" 2>/dev/null || :'
+done
+rust_dir=$(mktemp -d)
+eval "$(extract_function_before "$installer" package_has_rust_core upgrade_rust_core | sed '/^# The Rust core takes over/,$d')"
+last_version=v1.38.0
+package_has_rust_core "$rust_dir" && fail "a package without a Rust core was taken for one"
+mkdir "$rust_dir/rust"
+for file in engine.sh v2node v2node-core-rs v2node-zboard client; do echo x > "$rust_dir/rust/$file"; done
+echo v1.37.9 > "$rust_dir/rust/version"
+package_has_rust_core "$rust_dir" && fail "a Rust core of another release was accepted"
+echo v1.38.0 > "$rust_dir/rust/version"
+package_has_rust_core "$rust_dir" || fail "the package's own Rust core was refused"
+: > "$rust_dir/rust/v2node"
+package_has_rust_core "$rust_dir" && fail "an empty Rust program was accepted"
+rm -rf "$rust_dir"
 
 echo 'security_scripts_test: ok'

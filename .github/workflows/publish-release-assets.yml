@@ -40,7 +40,7 @@ jobs:
           shopt -s nullglob
           archives=(release-assets/znode-linux-*.zip)
           [[ ${#archives[@]} -eq 2 ]]
-          expected_files=$'LICENSE\nREADME.md\ngeoip.dat\ngeosite.dat\nznode'
+          expected_files=$'LICENSE\nREADME.md\ngeoip.dat\ngeosite.dat\nrust/client\nrust/engine.sh\nrust/v2node\nrust/v2node-core-rs\nrust/v2node-zboard\nrust/version\nznode'
           for archive in "${archives[@]}"; do
             size=$(wc -c < "$archive")
             [[ "$size" =~ ^[0-9]+$ && "$size" -ge 1048576 && "$size" -le 268435456 ]]
@@ -59,7 +59,18 @@ jobs:
             fi
             [[ $(wc -c < "$work/geoip.dat") -ge 1024 ]]
             [[ $(wc -c < "$work/geosite.dat") -ge 1024 ]]
+            [[ "$(cat "$work/rust/version")" == "$GITHUB_REF_NAME" ]]
+            bash -n "$work/rust/engine.sh"
+            # The bridge reports this to ZBoard, which compares it with the release.
+            grep -aqF "$GITHUB_REF_NAME rust" "$work/rust/v2node-zboard"
+            for file in client v2node v2node-core-rs v2node-zboard; do
+              [[ $(head -c 4 "$work/rust/$file" | od -An -tx1 | tr -d ' ') == 7f454c46 ]]
+            done
             if [[ "$archive" == *linux-64.zip ]]; then
+              chmod 0755 "$work"/rust/{client,v2node,v2node-zboard}
+              "$work/rust/client" version >/dev/null
+              "$work/rust/v2node" version | grep -q zboard
+              "$work/rust/v2node-zboard" --version >/dev/null
               chmod 0755 "$work/znode"
               reported=$("$work/znode" version | awk 'NR==1 {print $2}')
               [[ "${reported#v}" == "${GITHUB_REF_NAME#v}" ]]

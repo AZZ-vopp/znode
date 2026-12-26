@@ -430,7 +430,8 @@ install_runtime_geodata() (
     trap 'rm -rf "$transaction_directory"' EXIT
 
     for file in geoip.dat geosite.dat; do
-        install -m 0644 "$runtime_directory/$file" "$transaction_directory/new-$file" || return 1
+        # "command": this script has a function called install (the installer).
+        command install -m 0644 "$runtime_directory/$file" "$transaction_directory/new-$file" || return 1
         if [[ -e "$destination/$file" ]]; then
             cp -p "$destination/$file" "$transaction_directory/old-$file" || return 1
         else
@@ -496,6 +497,10 @@ download_verified_geodata_asset() {
 update_geodata() (
     local temporary_directory previous_directory metadata file start_status=0
 
+    if rust_core_active; then
+        rust_core geodata
+        return $?
+    fi
     acquire_znode_operation_lock || return 1
     temporary_directory=$(mktemp -d /etc/znode/.geodata-update.XXXXXX) || {
         release_znode_operation_lock
@@ -578,7 +583,58 @@ swap_runtime_trees() {
     rmdir "$transaction_directory" 2>/dev/null || true
 }
 
+# The Rust core serves this VPS; znode.service waits as the way back.
+rust_core_active() {
+    [[ x"${release}" != x"alpine" && -e /var/lib/v2node-zboard/active ]]
+}
+
+# rust_core COMMAND: the script that runs it, of this package or the one left
+# by the core that is running.
+rust_core() {
+    local script
+    local -a scripts=(/usr/local/znode/rust/engine.sh /var/lib/v2node-zboard/engine.sh)
+    # A running core is handled by the script that came with it.
+    rust_core_active && scripts=(/var/lib/v2node-zboard/engine.sh /usr/local/znode/rust/engine.sh)
+    for script in "${scripts[@]}"; do
+        if [[ -f "$script" && ! -L "$script" ]]; then
+            bash "$script" "$@"
+            return $?
+        fi
+    done
+    echo -e "${red}Bản ZNode này không kèm lõi Rust.${plain}"
+    return 1
+}
+
+rust_core_slot() {
+    [[ "$(cat /var/lib/v2node-zboard/slot 2>/dev/null)" == b ]] && echo b || echo a
+}
+
+# What is said to a session that is gone (lost SSH, "| head") fails to be
+# written; that must never count as a failure of the step that said it.
+echo() {
+    builtin echo "$@" 2>/dev/null || :
+}
+
+# The Rust core's own script and this one take turns: neither may change what is
+# in /usr/local/znode, or which core serves, while the other is at it.
+lock_core_switch() {
+    [[ x"${release}" != x"alpine" && -z "${V2Z_LOCKED:-}" ]] || return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    exec 8>/run/v2z.lock || return 1
+    chmod 600 /run/v2z.lock
+    if ! flock -w 300 8; then
+        echo -e "${red}Lõi Rust đang được thử hoặc đang chuyển; hãy thử lại sau vài phút.${plain}"
+        return 1
+    fi
+    export V2Z_LOCKED=1
+}
+
 start_znode_service() {
+    if rust_core_active; then
+        rust_core start || return 1
+        start_terminal_service
+        return $?
+    fi
     if [[ x"${release}" == x"alpine" ]]; then
         service znode start >/dev/null 2>&1 || return 1
     else
@@ -588,6 +644,11 @@ start_znode_service() {
 }
 
 stop_znode_service() {
+    if rust_core_active; then
+        systemctl stop znode-terminal >/dev/null 2>&1 || true
+        rust_core stop || true
+        return 0
+    fi
     if [[ x"${release}" == x"alpine" ]]; then
         service znode-terminal stop >/dev/null 2>&1 || true
         service znode stop >/dev/null 2>&1 || true
@@ -711,8 +772,9 @@ restore_runtime_after_failed_rollback() {
         return 1
     fi
     if ! install_runtime_geodata /usr/local/znode; then
-        echo -e "${red}Runtime ban đầu đã trở lại nhưng GeoIP/GeoSite không thể khôi phục; giữ dịch vụ dừng.${plain}"
-        return 1
+        # The lists in /etc/znode are whole all the same (they are replaced as
+        # a pair): customers without service would be worse than older lists.
+        echo -e "${yellow}Không khôi phục được GeoIP/GeoSite; dùng tiếp danh sách đang có trong /etc/znode.${plain}"
     fi
     start_znode_service || return 1
     sleep 2
@@ -722,11 +784,20 @@ restore_runtime_after_failed_rollback() {
 rollback() (
     acquire_znode_operation_lock || return 1
     trap release_znode_operation_lock EXIT
+    trap '' HUP PIPE
+    lock_core_switch || return 1
+    if rust_core_active; then
+        # The Go core of this same release is the way back; asked once more,
+        # the release before it.
+        rust_core rollback
+        return $?
+    fi
     if [[ ! -x /usr/local/znode.previous/znode ]]; then
         echo -e "${red}Chưa có bản trước để quay lại. Hãy cập nhật thành công ít nhất một lần trước.${plain}"
         return 1
     fi
-    local previous_version expected_checksum actual_checksum service_status=0
+    local previous_version expected_checksum actual_checksum service_status=0 left_version
+    left_version=$(/usr/local/znode/znode version 2>/dev/null | awk 'NR==1 {print $2}')
     if [[ ! -r /usr/local/znode.previous/.znode.sha256 ]]; then
         echo -e "${red}Bản dự phòng không có checksum tin cậy; từ chối thực thi.${plain}"
         return 1
@@ -762,6 +833,11 @@ rollback() (
     start_znode_service || service_status=$?
     sleep 2
     if [[ $service_status == 0 ]] && check_status; then
+        # Neither the release just left nor an older one takes the Rust core up
+        # again by itself.
+        if [[ -d /var/lib/v2node-zboard && -n "$left_version" ]]; then
+            printf 'v%s\n' "${left_version#v}" > /var/lib/v2node-zboard/failed || true
+        fi
         echo -e "${green}Đã quay lại bản trước. Dùng znode version và znode log để kiểm tra.${plain}"
         return 0
     fi
@@ -809,8 +885,12 @@ uninstall() {
     fi
     acquire_znode_operation_lock || return 1
     trap release_znode_operation_lock EXIT
+    lock_core_switch || return 1
     stop_znode_service
     remove_terminal_service
+    if [[ -d /var/lib/v2node-zboard ]]; then
+        rust_core remove || true
+    fi
     if [[ x"${release}" == x"alpine" ]]; then
         rc-update del znode
         rm /etc/init.d/znode -f
@@ -875,9 +955,15 @@ stop() {
 }
 
 restart() {
-    stop_znode_service
-    start_znode_service
-    local restart_status=$?
+    local restart_status=0
+    # The session may come through this VPS: stopping it must not stop us.
+    trap '' HUP PIPE
+    if rust_core_active; then
+        rust_core restart || restart_status=$?
+    else
+        stop_znode_service
+        start_znode_service || restart_status=$?
+    fi
     sleep 2
     if [[ $restart_status == 0 ]] && check_status; then
         echo -e "${green}Khởi động lại znode thành công. Dùng znode log để xem nhật ký.${plain}"
@@ -892,8 +978,13 @@ restart() {
 status() {
     if [[ x"${release}" == x"alpine" ]]; then
         service znode status
+    elif rust_core_active; then
+        rust_core status
     else
         systemctl status znode --no-pager -l
+        if [[ -d /usr/local/znode/rust ]]; then
+            rust_core status
+        fi
     fi
     if [[ $# == 0 ]]; then
         before_show_menu
@@ -904,6 +995,8 @@ enable() {
     local status=0
     if [[ x"${release}" == x"alpine" ]]; then
         rc-update add znode || status=$?
+    elif rust_core_active; then
+        systemctl enable v2node-zboard "v2rs@$(rust_core_slot)" v2z-guard.timer || status=$?
     else
         systemctl enable znode || status=$?
     fi
@@ -924,6 +1017,9 @@ disable() {
     if [[ x"${release}" == x"alpine" ]]; then
         rc-update del znode || status=$?
         rc-update del znode-terminal default >/dev/null 2>&1 || true
+    elif rust_core_active; then
+        systemctl disable v2node-zboard v2rs@a v2rs@b v2z-guard.timer || status=$?
+        systemctl disable znode-terminal >/dev/null 2>&1 || true
     else
         systemctl disable znode || status=$?
         systemctl disable znode-terminal >/dev/null 2>&1 || true
@@ -942,6 +1038,8 @@ disable() {
 show_log() {
     if [[ x"${release}" == x"alpine" ]]; then
         echo -e "${red}Alpine hiện chưa hỗ trợ xem nhật ký bằng chức năng này${plain}\n" && exit 1
+    elif rust_core_active; then
+        rust_core log
     else
         journalctl -u znode.service -e --no-pager -f
     fi
@@ -992,8 +1090,11 @@ check_status() {
         else
             return 1
         fi
+    elif rust_core_active; then
+        systemctl is-active --quiet v2rs@a || systemctl is-active --quiet v2rs@b || return 1
     else
-        systemctl is-active --quiet znode
+        # systemd says 3 for "inactive"; the callers know 0, 1 and 2.
+        systemctl is-active --quiet znode || return 1
     fi
 }
 
@@ -1006,7 +1107,11 @@ check_enabled() {
             return 0
         fi
     else
-        temp=$(systemctl is-enabled znode)
+        if rust_core_active; then
+            temp=$(systemctl is-enabled "v2rs@$(rust_core_slot)")
+        else
+            temp=$(systemctl is-enabled znode)
+        fi
         if [[ x"${temp}" == x"enabled" ]]; then
             return 0
         else
@@ -1071,6 +1176,9 @@ show_enable_status() {
 show_znode_version() {
     echo -n "Phiên bản znode: "
     /usr/local/znode/znode version
+    if rust_core_active; then
+        echo "Đang chạy lõi Rust: $(cat /usr/local/lib/v2rs/version 2>/dev/null), $("/usr/local/lib/v2rs/$(rust_core_slot)/v2node" version 2>/dev/null | head -n 1)"
+    fi
     echo ""
     if [[ $# == 0 ]]; then
         before_show_menu
@@ -1100,7 +1208,10 @@ show_usage() {
     echo "znode update       - Cập nhật znode"
     echo "znode update x.x.x - Cài hoặc rollback tới phiên bản chỉ định (đã xác minh SHA-256)"
     echo "znode update-geodata - Cập nhật geoip.dat và geosite.dat của Xray"
-    echo "znode rollback     - Quay lại bản znode trước đó"
+    echo "znode rollback     - Đang lõi Rust: về lõi Go; đang lõi Go: về bản znode trước đó"
+    echo "znode engine auto  - Dùng lõi Rust khi VPS chạy được, không thì lõi Go (mặc định)"
+    echo "znode engine go    - Luôn dùng lõi Go"
+    echo "znode engine rust  - Thử và chuyển sang lõi Rust ngay"
     echo "znode install      - Cài đặt znode"
     echo "znode uninstall    - Gỡ cài đặt znode"
     echo "znode version      - Xem phiên bản znode"
@@ -1170,6 +1281,7 @@ if [[ $# > 0 ]]; then
         "update") check_install 0 && update 0 $2 ;;
         "update-geodata") check_install 0 && update_geodata ;;
         "rollback") check_install 0 && rollback 0 ;;
+        "engine") check_install 0 && rust_core use "${2:-}" ;;
         "config") config $* ;;
         "generate") generate_config_file ;;
         "install") check_uninstall 0 && install 0 ;;

@@ -829,16 +829,16 @@ install_base() {
             echo "Đang cài kho EPEL..."
             yum install -y epel-release >/dev/null 2>&1
         fi
-        need_install_yum wget curl unzip tar cronie socat ca-certificates openssl pv nano jq
+        need_install_yum wget curl unzip tar cronie socat ca-certificates openssl pv nano jq iproute
         update-ca-trust force-enable >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"alpine" ]]; then
         need_install_apk wget curl unzip tar socat ca-certificates openssl pv nano jq
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"debian" ]]; then
-        need_install_apt wget curl unzip tar cron socat ca-certificates openssl pv nano jq
+        need_install_apt wget curl unzip tar cron socat ca-certificates openssl pv nano jq iproute2
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"ubuntu" ]]; then
-        need_install_apt wget curl unzip tar cron socat ca-certificates openssl pv nano jq
+        need_install_apt wget curl unzip tar cron socat ca-certificates openssl pv nano jq iproute2
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"arch" ]]; then
         echo "Đang cập nhật cơ sở dữ liệu gói..."
@@ -847,6 +847,32 @@ install_base() {
         echo "Đang cài các gói bắt buộc..."
         pacman -S --noconfirm --needed wget curl unzip tar cronie socat ca-certificates openssl pv nano jq >/dev/null 2>&1
     fi
+}
+
+# The Rust core serves this VPS (rust/engine.sh of the package put it there);
+# znode.service then waits as the way back and does not start.
+rust_core_active() {
+    [[ x"${release}" != x"alpine" && -e /var/lib/v2node-zboard/active ]]
+}
+
+# What is said to a session that is gone (lost SSH, "| head") fails to be
+# written; that must never count as a failure of the step that said it.
+echo() {
+    builtin echo "$@" 2>/dev/null || :
+}
+
+# The Rust core's own script and this one take turns: neither may change what is
+# in /usr/local/znode, or which core serves, while the other is at it.
+lock_core_switch() {
+    [[ x"${release}" != x"alpine" && -z "${V2Z_LOCKED:-}" ]] || return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    exec 8>/run/v2z.lock || return 1
+    chmod 600 /run/v2z.lock
+    if ! flock -w 300 8; then
+        echo -e "${red}Lõi Rust đang được thử hoặc đang chuyển; hãy thử lại sau vài phút.${plain}"
+        return 1
+    fi
+    export V2Z_LOCKED=1
 }
 
 # 0: running, 1: not running, 2: not installed
@@ -862,6 +888,10 @@ check_status() {
             return 1
         fi
     else
+        if rust_core_active; then
+            systemctl is-active --quiet v2rs@a || systemctl is-active --quiet v2rs@b
+            return $?
+        fi
         # `systemctl status` is human-facing and its wording/localization can
         # change. Query the machine-readable active state for the rollback gate.
         systemctl is-active --quiet znode
@@ -1065,6 +1095,30 @@ rollback_activated_runtime() {
     rm -rf "$current_directory"
     remove_terminal_service
     echo -e "${yellow}Đã gỡ runtime mới vì đây là lần cài đầu và không có bản trước để khôi phục.${plain}"
+}
+
+# The package's own Rust core, whole and of this very release. Without it the
+# VPS simply stays on the Go core.
+package_has_rust_core() {
+    local directory="$1" file
+    for file in engine.sh v2node v2node-core-rs v2node-zboard client version; do
+        [[ -f "$directory/rust/$file" && -s "$directory/rust/$file" ]] || return 1
+    done
+    [[ "$(tr -d '[:space:]' < "$directory/rust/version")" == "v${last_version#v}" ]]
+}
+
+# The Rust core takes over from its older self: tried beside it first, then it
+# takes new customers while the old one finishes the ones it has.
+upgrade_rust_core() {
+    bash "$1/rust/engine.sh" upgrade
+}
+
+# A package without a Rust core (an older release asked for by number): the Go
+# core has to serve again before it can be replaced.
+leave_rust_core() {
+    local script=/var/lib/v2node-zboard/engine.sh
+    [[ -f "$script" ]] || script=/var/lib/v2node-zboard/trial.sh
+    bash "$script" rollback
 }
 
 validate_release_version() {
@@ -1377,6 +1431,11 @@ install_znode() {
         exit 1
     fi
     chmod 755 "$staging_directory/znode"
+    if package_has_rust_core "$staging_directory"; then
+        chmod 755 "$staging_directory"/rust/{engine.sh,v2node,v2node-core-rs,v2node-zboard,client}
+    else
+        rm -rf "$staging_directory/rust"
+    fi
     extracted_version=$("$staging_directory/znode" version 2>/dev/null | awk 'NR==1 {print $2}')
     if [[ "${extracted_version#v}" != "${last_version#v}" ]]; then
         echo -e "${red}Binary báo phiên bản ${extracted_version:-không xác định}, không khớp release ${last_version}.${plain}"
@@ -1401,6 +1460,13 @@ install_znode() {
     fi
     printf 'DISABLE_EXECUTE=%s\n' "$DISABLE_EXECUTE" > /etc/znode/terminal.env
     chmod 600 /etc/znode/terminal.env
+
+    # A lost SSH session (this VPS may be the way in) must not stop it halfway.
+    trap '' HUP PIPE
+    if ! lock_core_switch; then
+        rm -rf "$staging_directory"
+        exit 1
+    fi
 
     # Only replace the live tree after the archive, checksum, paths, binary and
     # geodata have all passed validation. The former tree becomes the sole
@@ -1574,17 +1640,28 @@ EOF
             fi
             exit 1
         fi
-        if [[ x"${release}" == x"alpine" ]]; then
-            service znode restart
+        local runtime_status=0
+        if rust_core_active && [[ -d "$current_directory/rust" ]]; then
+            upgrade_rust_core "$current_directory" || runtime_status=1
         else
-            systemctl restart znode
+            if rust_core_active; then
+                leave_rust_core
+            fi
+            if [[ x"${release}" == x"alpine" ]]; then
+                service znode restart
+            else
+                systemctl restart znode
+            fi
+            sleep 2
+            check_status || runtime_status=$?
         fi
-        sleep 2
-        check_status
-        local runtime_status=$?
         echo -e ""
         if [[ $runtime_status == 0 ]]; then
-            echo -e "${green}Khởi động lại znode thành công${plain}"
+            if rust_core_active; then
+                echo -e "${green}Lõi Rust đã lên bản mới, khách đang nối không bị cắt${plain}"
+            else
+                echo -e "${green}Khởi động lại znode thành công${plain}"
+            fi
         else
             echo -e "${red}Runtime mới không khởi động; đang khôi phục bản trước.${plain}"
             if rollback_activated_runtime "$had_previous"; then
@@ -1627,6 +1704,17 @@ EOF
 
     cd $cur_dir
     rm -f install.sh
+    if rust_core_active; then
+        echo -e "${green}XONG: znode ${last_version}, lõi Rust.${plain}"
+        return 0
+    fi
+    if [[ x"${release}" != x"alpine" && -d "$current_directory/rust" ]]; then
+        # Tried beside the Go core in a minute; it takes over only when a real
+        # login works, and the Go core keeps serving when anything is amiss.
+        if bash "$current_directory/rust/engine.sh" arm; then
+            echo -e "${yellow}Lõi Rust sẽ được chạy thử bên cạnh rồi tự thay nếu đạt. Xem: znode status. Ở lại lõi Go: znode engine go${plain}"
+        fi
+    fi
     echo "------------------------------------------"
     echo -e "Cách sử dụng script quản lý: "
     echo "------------------------------------------"
@@ -1641,7 +1729,8 @@ EOF
     echo "znode generate     - Hướng dẫn enrollment Agent qua ZBoard"
     echo "znode update       - Cập nhật znode"
     echo "znode update x.x.x - Cài hoặc rollback tới phiên bản chỉ định (đã xác minh SHA-256)"
-    echo "znode rollback     - Quay lại bản znode trước đó"
+    echo "znode rollback     - Đang lõi Rust: về lõi Go; đang lõi Go: về bản znode trước đó"
+    echo "znode engine       - Chọn lõi: auto (tự chọn), go, rust"
     echo "znode install      - Cài đặt znode"
     echo "znode uninstall    - Gỡ cài đặt znode"
     echo "znode version      - Xem phiên bản znode"
