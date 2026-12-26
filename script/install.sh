@@ -855,6 +855,12 @@ rust_core_active() {
     [[ x"${release}" != x"alpine" && -e /var/lib/v2node-zboard/active ]]
 }
 
+# It has no node to serve: only its link to ZBoard runs.
+rust_core_idle() {
+    systemctl is-active --quiet v2node-zboard \
+        && jq -e '(.nodes|length)==0' /var/lib/v2node-zboard/status.json >/dev/null 2>&1
+}
+
 # What is said to a session that is gone (lost SSH, "| head") fails to be
 # written; that must never count as a failure of the step that said it.
 echo() {
@@ -889,7 +895,7 @@ check_status() {
         fi
     else
         if rust_core_active; then
-            systemctl is-active --quiet v2rs@a || systemctl is-active --quiet v2rs@b
+            systemctl is-active --quiet v2rs@a || systemctl is-active --quiet v2rs@b || rust_core_idle
             return $?
         fi
         # `systemctl status` is human-facing and its wording/localization can
@@ -940,6 +946,9 @@ EOF
             return 1
         fi
         echo -e "${green}Znode agent config generated; assigned nodes will be synchronized automatically.${plain}"
+}
+
+start_new_agent() {
         if [[ x"${release}" == x"alpine" ]]; then
             service znode restart
         else
@@ -1097,13 +1106,69 @@ rollback_activated_runtime() {
     echo -e "${yellow}Đã gỡ runtime mới vì đây là lần cài đầu và không có bản trước để khôi phục.${plain}"
 }
 
+# From v1.39.0 on: znode itself is the Rust program, there is no Go core.
+rust_only_package() {
+    [[ -f "$1/rust/engine.sh" && ! -e "$1/rust/v2node-zboard" ]]
+}
+
+# How the choice of the Go core is taken back; a release without a Rust core
+# has no "znode engine".
+rust_engine_choice() {
+    if [[ -f /usr/local/znode/rust/engine.sh || -f /var/lib/v2node-zboard/engine.sh ]]; then
+        echo "znode engine auto"
+    else
+        echo "rm /var/lib/v2node-zboard/engine"
+    fi
+}
+
+# Why the package cannot run here, before anything is touched.
+refuse_rust_only_package() {
+    if [[ x"${release}" == x"alpine" ]]; then
+        echo -e "${red}Từ v1.39.0 ZNode chỉ có lõi Rust và cần systemd; Alpine dùng bản cuối cho nó: znode update v1.38.0${plain}"
+        return 0
+    fi
+    if ! rust_core_active && [[ "$(cat /var/lib/v2node-zboard/engine 2>/dev/null)" == go ]]; then
+        echo -e "${red}VPS này đang chọn ở lại lõi Go (znode engine go), mà từ v1.39.0 chỉ còn lõi Rust. Muốn lên: $(rust_engine_choice), rồi cập nhật lại.${plain}"
+        return 0
+    fi
+    return 1
+}
+
+# The two directories change places back. What is running keeps running.
+# The release before the running one is the way back of the guard and of
+# "znode rollback". An update that fails gives it back, and installing the
+# running release once more does not cost it.
+set_previous_tree_aside() {
+    if [[ -d /usr/local/znode.previous ]]; then
+        rm -rf /usr/local/znode.older && mv /usr/local/znode.previous /usr/local/znode.older
+    fi
+}
+put_previous_tree_back() {
+    rm -rf /usr/local/znode && mv /usr/local/znode.previous /usr/local/znode || return 1
+    [[ ! -d /usr/local/znode.older ]] || mv /usr/local/znode.older /usr/local/znode.previous
+}
+settle_previous_tree() {
+    local version
+    [[ -d /usr/local/znode.older ]] || return 0
+    version=$(/usr/local/znode.previous/znode version 2>/dev/null | awk 'NR==1 {print $2}')
+    if [[ "${version#v}" == "${last_version#v}" ]]; then
+        rm -rf /usr/local/znode.previous
+        mv /usr/local/znode.older /usr/local/znode.previous
+    else
+        rm -rf /usr/local/znode.older
+    fi
+}
+
 # The package's own Rust core, whole and of this very release. Without it the
 # VPS simply stays on the Go core.
 package_has_rust_core() {
     local directory="$1" file
-    for file in engine.sh v2node v2node-core-rs v2node-zboard client version; do
+    for file in engine.sh v2node v2node-core-rs version; do
         [[ -f "$directory/rust/$file" && -s "$directory/rust/$file" ]] || return 1
     done
+    # The releases before v1.39.0 carried a Go core too, and more files here.
+    rust_only_package "$directory" \
+        || [[ -s "$directory/rust/v2node-zboard" && -s "$directory/rust/client" ]] || return 1
     [[ "$(tr -d '[:space:]' < "$directory/rust/version")" == "v${last_version#v}" ]]
 }
 
@@ -1118,7 +1183,11 @@ upgrade_rust_core() {
 leave_rust_core() {
     local script=/var/lib/v2node-zboard/engine.sh
     [[ -f "$script" ]] || script=/var/lib/v2node-zboard/trial.sh
-    bash "$script" rollback
+    if grep -q '^  leave)' "$script"; then
+        bash "$script" leave
+    else
+        bash "$script" rollback
+    fi
 }
 
 validate_release_version() {
@@ -1358,8 +1427,9 @@ download_verified_release() {
     fi
 }
 
+# $1: where to leave it for later; without it it takes its place at once.
 install_manager_script() {
-    local temporary manager_ref
+    local temporary manager_ref destination="${1:-/usr/bin/znode}"
     temporary=$(mktemp /usr/bin/.znode.XXXXXX) || return 1
     manager_ref=$(latest_release_version "$RELEASE_REPO_ARG")
     if [[ -z "$manager_ref" ]] \
@@ -1368,10 +1438,183 @@ install_manager_script() {
         echo -e "${red}Không tải được manager đã xác minh từ release bảo mật mới nhất.${plain}"
         return 1
     fi
-    if ! chmod 0755 "$temporary" || ! mv -f "$temporary" /usr/bin/znode; then
+    if ! chmod 0755 "$temporary" || ! mv -f "$temporary" "$destination"; then
         rm -f "$temporary"
         echo -e "${red}Không thể cài manager script theo giao dịch atomic; manager hiện tại được giữ nguyên.${plain}"
         return 1
+    fi
+}
+
+write_systemd_units() {
+    # Whole on the disk before they get their names: a power cut must not
+    # leave an empty unit where the one that starts everything was.
+    cat <<EOF > /etc/systemd/system/.znode.service.new
+[Unit]
+Description=znode Service
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+# Never stop retrying: a VPS that boots while the panel is unreachable must
+# come back on its own once the panel answers.
+StartLimitIntervalSec=0
+
+[Service]
+User=root
+Group=root
+Type=simple
+Environment=XRAY_LOCATION_ASSET=/etc/znode
+LimitNOFILE=262144
+TasksMax=8192
+MemoryHigh=80%
+MemoryMax=90%
+WorkingDirectory=/usr/local/znode/
+ExecStart=/usr/local/znode/znode server
+TimeoutStopSec=45s
+Restart=on-failure
+# Clients of this VPS are offline until ZNode is back: restart quickly after
+# a crash or a loadguard/memguard restart (was 30 s).
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cat <<EOF > /etc/systemd/system/.znode-terminal.service.new
+[Unit]
+Description=znode outbound terminal relay
+After=network.target nss-lookup.target
+Wants=network.target
+
+[Service]
+User=root
+Group=root
+Type=simple
+WorkingDirectory=/usr/local/znode/
+EnvironmentFile=-/etc/znode/terminal.env
+ExecStart=/usr/local/znode/znode terminal
+TimeoutStopSec=45s
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    sync
+    mv -f /etc/systemd/system/.znode.service.new /etc/systemd/system/znode.service
+    mv -f /etc/systemd/system/.znode-terminal.service.new /etc/systemd/system/znode-terminal.service
+}
+
+# A release with only the Rust core. The new programs are tried first, beside
+# whatever serves this VPS; until that has passed nothing here changes, and
+# what runs keeps running until the moment the new core takes its place.
+install_rust_only_znode() {
+    local staging="$1"
+    local current_directory="/usr/local/znode"
+    local previous_directory="/usr/local/znode.previous"
+    local manager="/usr/bin/.znode.next" had_previous=false step=install
+
+    # The power went halfway through an earlier one.
+    if [[ -d /usr/local/znode.older && ! -d "$previous_directory" ]]; then
+        mv /usr/local/znode.older "$previous_directory"
+    fi
+    trap 'rm -rf "$staging" "$manager"; exit 130' INT
+    trap 'rm -rf "$staging" "$manager"; exit 143' TERM
+    if ! install_manager_script "$manager"; then
+        rm -rf "$staging"
+        exit 1
+    fi
+    if [[ ! -f /etc/znode/config.json ]]; then
+        if ! generate_znode_agent_config "$API_HOST_ARG" "$AGENT_ID_ARG" "$AGENT_TOKEN_ARG" "$POLL_INTERVAL_ARG"; then
+            rm -rf "$staging" "$manager"
+            exit 1
+        fi
+    elif ! ensure_zboard_config_type || ! migrate_legacy_connection_profile || ! migrate_legacy_agent_redis_placeholder; then
+        echo -e "${red}Không xác minh được cấu hình /etc/znode/config.json; chưa thay đổi gì.${plain}"
+        rm -rf "$staging" "$manager"
+        exit 1
+    fi
+    if ! bash "$staging/rust/engine.sh" try; then
+        rm -rf "$staging" "$manager"
+        echo -e "${red}Chưa cài ${last_version}: $(cat /var/lib/v2node-zboard/why 2>/dev/null)${plain}"
+        exit 1
+    fi
+
+    # From here on it is carried through, or put back.
+    trap '' INT TERM
+    # The new command knows the older releases too, and only it can stop a
+    # Rust core: it is there before a power cut can leave one running.
+    mv -f "$manager" /usr/bin/znode || echo -e "${yellow}Chưa thay được lệnh znode; chạy lại: znode update_shell${plain}"
+    sync
+    if [[ -d "$current_directory" ]]; then
+        had_previous=true
+        if ! write_runtime_checksum "$current_directory"; then
+            echo -e "${red}Không thể chốt checksum bản hiện tại; giữ bản đang chạy.${plain}"
+            rm -rf "$staging" "$manager"
+            exit 1
+        fi
+        # In one step where the file system can: no power cut may find the
+        # VPS without a znode.
+        if ! set_previous_tree_aside; then
+            rm -rf "$staging" "$manager"
+            exit 1
+        fi
+        if "$staging/znode" exchange "$staging" "$current_directory" 2>/dev/null; then
+            if ! mv "$staging" "$previous_directory"; then
+                "$current_directory/znode" exchange "$staging" "$current_directory"
+                exit 1
+            fi
+            staging=""
+        elif ! mv "$current_directory" "$previous_directory"; then
+            [[ -d "$previous_directory" || ! -d /usr/local/znode.older ]] || mv /usr/local/znode.older "$previous_directory"
+            rm -rf "$staging" "$manager"
+            exit 1
+        fi
+    fi
+    if [[ -n "$staging" ]] && ! mv "$staging" "$current_directory"; then
+        [[ "$had_previous" == true ]] && put_previous_tree_back
+        echo -e "${red}Không thể đưa bản mới vào chỗ; đã giữ bản hiện tại.${plain}"
+        exit 1
+    fi
+    chmod 755 "$current_directory"
+    if ! install_geodata "$current_directory"; then
+        echo -e "${yellow}Không thay được GeoIP/GeoSite; dùng tiếp danh sách đang có.${plain}"
+    fi
+    write_systemd_units
+    systemctl daemon-reload
+    systemctl enable znode >/dev/null 2>&1
+
+    rust_core_active && step=upgrade
+    if ! V2Z_TRIED=1 bash "$current_directory/rust/engine.sh" "$step"; then
+        rm -f "$manager"
+        if [[ "$had_previous" == true ]]; then
+            put_previous_tree_back
+            rust_core_active || systemctl start znode
+            sleep 2
+            check_status && echo -e "${yellow}Bản trước vẫn phục vụ khách.${plain}" \
+                || echo -e "${red}Bản trước không chạy lại được, hãy xem: znode log${plain}"
+        else
+            systemctl disable --now znode >/dev/null 2>&1
+            rm -rf "$current_directory"
+        fi
+        echo -e "${red}Chưa lên được ${last_version}: $(cat /var/lib/v2node-zboard/why 2>/dev/null)${plain}"
+        exit 1
+    fi
+
+    # It serves: from here on nothing is a reason to go back.
+    settle_previous_tree
+    # What updates that a power cut or a kill ended have left behind.
+    find /usr/local -maxdepth 1 -name 'znode.new.*' -mmin +60 -exec rm -rf {} +
+    printf '%s\n' "$RELEASE_REPO_ARG" > /etc/znode/release-repo
+    printf '%s\n' "$RELEASE_BRANCH_ARG" > /etc/znode/release-branch
+    chmod 644 /etc/znode/release-repo /etc/znode/release-branch
+    install_log_cleanup
+    remove_kernel_tuning
+    cd "$cur_dir" && rm -f install.sh
+    echo -e "${green}XONG: znode ${last_version}, lõi Rust.${plain}"
+    # Last: the session that types this may be the terminal itself.
+    if [[ "$DISABLE_EXECUTE" == "1" ]]; then
+        systemctl disable --now znode-terminal >/dev/null 2>&1 || true
+    else
+        systemctl enable znode-terminal >/dev/null 2>&1
+        start_terminal_service || echo -e "${yellow}Dịch vụ terminal chưa chạy; xem: journalctl -u znode-terminal${plain}"
     fi
 }
 
@@ -1432,7 +1675,7 @@ install_znode() {
     fi
     chmod 755 "$staging_directory/znode"
     if package_has_rust_core "$staging_directory"; then
-        chmod 755 "$staging_directory"/rust/{engine.sh,v2node,v2node-core-rs,v2node-zboard,client}
+        chmod 755 "$staging_directory"/rust/*
     else
         rm -rf "$staging_directory/rust"
     fi
@@ -1452,6 +1695,10 @@ install_znode() {
         rm -rf "$staging_directory"
         exit 1
     fi
+    if rust_only_package "$staging_directory" && refuse_rust_only_package; then
+        rm -rf "$staging_directory"
+        exit 1
+    fi
     mkdir /etc/znode/ -p
     if ! ensure_instance_secret; then
         echo -e "${red}Không thể tạo khóa định danh riêng cho VPS; hủy cài đặt terminal.${plain}"
@@ -1466,6 +1713,11 @@ install_znode() {
     if ! lock_core_switch; then
         rm -rf "$staging_directory"
         exit 1
+    fi
+
+    if rust_only_package "$staging_directory"; then
+        install_rust_only_znode "$staging_directory"
+        return 0
     fi
 
     # Only replace the live tree after the archive, checksum, paths, binary and
@@ -1547,56 +1799,7 @@ EOF
         fi
         echo -e "${green}Đã cài znode ${last_version}${plain} và bật tự khởi động cùng hệ thống."
     else
-        rm /etc/systemd/system/znode.service -f
-        cat <<EOF > /etc/systemd/system/znode.service
-[Unit]
-Description=znode Service
-After=network-online.target nss-lookup.target
-Wants=network-online.target
-# Never stop retrying: a VPS that boots while the panel is unreachable must
-# come back on its own once the panel answers.
-StartLimitIntervalSec=0
-
-[Service]
-User=root
-Group=root
-Type=simple
-Environment=XRAY_LOCATION_ASSET=/etc/znode
-LimitNOFILE=262144
-TasksMax=8192
-MemoryHigh=80%
-MemoryMax=90%
-WorkingDirectory=/usr/local/znode/
-ExecStart=/usr/local/znode/znode server
-TimeoutStopSec=45s
-Restart=on-failure
-# Clients of this VPS are offline until ZNode is back: restart quickly after
-# a crash or a loadguard/memguard restart (was 30 s).
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-        cat <<EOF > /etc/systemd/system/znode-terminal.service
-[Unit]
-Description=znode outbound terminal relay
-After=network.target nss-lookup.target
-Wants=network.target
-
-[Service]
-User=root
-Group=root
-Type=simple
-WorkingDirectory=/usr/local/znode/
-EnvironmentFile=-/etc/znode/terminal.env
-ExecStart=/usr/local/znode/znode terminal
-TimeoutStopSec=45s
-Restart=on-failure
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-EOF
+        write_systemd_units
         systemctl daemon-reload
         systemctl enable znode
         if [[ "$DISABLE_EXECUTE" == "1" ]]; then
@@ -1611,7 +1814,8 @@ EOF
     fi
 
     if [[ ! -f /etc/znode/config.json ]]; then
-        if ! generate_znode_agent_config "$API_HOST_ARG" "$AGENT_ID_ARG" "$AGENT_TOKEN_ARG" "$POLL_INTERVAL_ARG"; then
+        if ! generate_znode_agent_config "$API_HOST_ARG" "$AGENT_ID_ARG" "$AGENT_TOKEN_ARG" "$POLL_INTERVAL_ARG" \
+            || ! start_new_agent; then
             if ! rollback_activated_runtime "$had_previous"; then
                 echo -e "${red}Không thể rollback sau lỗi tạo cấu hình Agent; hãy kiểm tra dịch vụ thủ công.${plain}"
             fi
@@ -1642,7 +1846,17 @@ EOF
         fi
         local runtime_status=0
         if rust_core_active && [[ -d "$current_directory/rust" ]]; then
-            upgrade_rust_core "$current_directory" || runtime_status=1
+            if ! upgrade_rust_core "$current_directory"; then
+                if [[ -e "$current_directory/rust/v2node-zboard" ]]; then
+                    # An older release with both cores: its Go core serves what its Rust core cannot yet.
+                    rust_core_active && leave_rust_core
+                    systemctl is-active --quiet znode || systemctl restart znode
+                    sleep 2
+                    check_status || runtime_status=1
+                else
+                    runtime_status=1
+                fi
+            fi
         else
             if rust_core_active; then
                 leave_rust_core
@@ -1680,16 +1894,18 @@ EOF
     # enable --now does not replace an already-running process after an
     # in-place runtime swap. Restart the relay here so it always executes the
     # current binary, including the first-config path above.
-    if ! start_terminal_service; then
+    # Back from a release without a Go core: that one cannot simply be started
+    # again, and the older one serves already. Nothing below is worth an outage.
+    if rust_only_package "$previous_directory"; then
+        start_terminal_service || echo -e "${yellow}Dịch vụ terminal chưa chạy; xem: journalctl -u znode-terminal${plain}"
+        install_manager_script || echo -e "${yellow}Chưa thay được lệnh znode; chạy lại: znode update_shell${plain}"
+    elif ! start_terminal_service; then
         echo -e "${red}Dịch vụ terminal riêng không khởi động được; đang rollback runtime.${plain}"
         if ! rollback_activated_runtime "$had_previous"; then
             echo -e "${red}Không thể rollback sau lỗi terminal; hãy kiểm tra dịch vụ thủ công.${plain}"
         fi
         exit 1
-    fi
-
-
-    if ! install_manager_script; then
+    elif ! install_manager_script; then
         echo -e "${red}Cài manager script thất bại; đang rollback runtime mới.${plain}"
         if ! rollback_activated_runtime "$had_previous"; then
             echo -e "${red}Không thể rollback sau lỗi manager script; hãy kiểm tra dịch vụ thủ công.${plain}"
@@ -1729,8 +1945,7 @@ EOF
     echo "znode generate     - Hướng dẫn enrollment Agent qua ZBoard"
     echo "znode update       - Cập nhật znode"
     echo "znode update x.x.x - Cài hoặc rollback tới phiên bản chỉ định (đã xác minh SHA-256)"
-    echo "znode rollback     - Đang lõi Rust: về lõi Go; đang lõi Go: về bản znode trước đó"
-    echo "znode engine       - Chọn lõi: auto (tự chọn), go, rust"
+    echo "znode rollback     - Quay về bản znode trước đó"
     echo "znode install      - Cài đặt znode"
     echo "znode uninstall    - Gỡ cài đặt znode"
     echo "znode version      - Xem phiên bản znode"

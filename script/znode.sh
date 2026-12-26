@@ -781,20 +781,44 @@ restore_runtime_after_failed_rollback() {
     check_status
 }
 
+# From a release with a Go core back to one that has none: that core is tried
+# beside the running one first, and nothing is stopped before it has passed.
+rollback_to_rust_only() {
+    local engine=rust/engine.sh
+    echo -e "${yellow}Đang quay lại bản ZNode trước...${plain}"
+    if ! bash "/usr/local/znode.previous/$engine" try; then
+        echo -e "${red}Bản trước chạy thử không đạt; bản hiện hành vẫn phục vụ.${plain}"
+        return 1
+    fi
+    trap '' INT TERM
+    swap_runtime_trees || return 1
+    if ! V2Z_TRIED=1 bash "/usr/local/znode/$engine" install; then
+        echo -e "${red}Bản trước không lên được; đang trả lại bản vừa rời.${plain}"
+        swap_runtime_trees
+        systemctl start znode
+        return 1
+    fi
+    start_terminal_service || true
+    echo -e "${green}Đã quay lại bản trước. Dùng znode version và znode log để kiểm tra.${plain}"
+}
+
 rollback() (
     acquire_znode_operation_lock || return 1
     trap release_znode_operation_lock EXIT
     trap '' HUP PIPE
     lock_core_switch || return 1
     if rust_core_active; then
-        # The Go core of this same release is the way back; asked once more,
-        # the release before it.
+        # The release before this one, whichever core it has.
         rust_core rollback
         return $?
     fi
     if [[ ! -x /usr/local/znode.previous/znode ]]; then
         echo -e "${red}Chưa có bản trước để quay lại. Hãy cập nhật thành công ít nhất một lần trước.${plain}"
         return 1
+    fi
+    if [[ -f /usr/local/znode.previous/rust/engine.sh && ! -e /usr/local/znode.previous/rust/v2node-zboard ]]; then
+        rollback_to_rust_only
+        return $?
     fi
     local previous_version expected_checksum actual_checksum service_status=0 left_version
     left_version=$(/usr/local/znode/znode version 2>/dev/null | awk 'NR==1 {print $2}')
@@ -902,7 +926,7 @@ uninstall() {
     fi
     rm /etc/znode/ -rf
     rm /usr/local/znode/ -rf
-    rm /usr/local/znode.previous/ -rf
+    rm /usr/local/znode.previous/ /usr/local/znode.older/ -rf
     release_znode_operation_lock
 
     echo ""
@@ -960,6 +984,7 @@ restart() {
     trap '' HUP PIPE
     if rust_core_active; then
         rust_core restart || restart_status=$?
+        start_terminal_service || true # it reads the address of zboard only when it starts
     else
         stop_znode_service
         start_znode_service || restart_status=$?
@@ -1091,7 +1116,10 @@ check_status() {
             return 1
         fi
     elif rust_core_active; then
-        systemctl is-active --quiet v2rs@a || systemctl is-active --quiet v2rs@b || return 1
+        # Without a node to serve only its link to ZBoard runs.
+        systemctl is-active --quiet v2rs@a || systemctl is-active --quiet v2rs@b \
+            || { systemctl is-active --quiet v2node-zboard \
+                && jq -e '(.nodes|length)==0' /var/lib/v2node-zboard/status.json >/dev/null 2>&1; } || return 1
     else
         # systemd says 3 for "inactive"; the callers know 0, 1 and 2.
         systemctl is-active --quiet znode || return 1
@@ -1203,15 +1231,11 @@ show_usage() {
     echo "znode disable      - Tắt tự khởi động cùng hệ thống"
     echo "znode log          - Xem nhật ký znode"
     echo "znode check        - Kiểm tra trang REALITY, cổng node, đồng hồ, ổ đĩa"
-    echo "znode x25519       - Tạo khóa x25519"
     echo "znode generate     - Hướng dẫn enrollment Agent qua ZBoard"
     echo "znode update       - Cập nhật znode"
     echo "znode update x.x.x - Cài hoặc rollback tới phiên bản chỉ định (đã xác minh SHA-256)"
     echo "znode update-geodata - Cập nhật geoip.dat và geosite.dat của Xray"
-    echo "znode rollback     - Đang lõi Rust: về lõi Go; đang lõi Go: về bản znode trước đó"
-    echo "znode engine auto  - Dùng lõi Rust khi VPS chạy được, không thì lõi Go (mặc định)"
-    echo "znode engine go    - Luôn dùng lõi Go"
-    echo "znode engine rust  - Thử và chuyển sang lõi Rust ngay"
+    echo "znode rollback     - Quay về bản znode trước đó"
     echo "znode install      - Cài đặt znode"
     echo "znode uninstall    - Gỡ cài đặt znode"
     echo "znode version      - Xem phiên bản znode"

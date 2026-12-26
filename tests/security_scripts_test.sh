@@ -103,7 +103,8 @@ contains "$installer" 'update được đánh dấu thất bại'
 contains "$installer" 'manager_ref=$(latest_release_version "$RELEASE_REPO_ARG")'
 contains "$installer" 'download_verified_script_asset "$RELEASE_REPO_ARG" "$manager_ref" znode.sh "$temporary"'
 contains "$installer" 'temporary=$(mktemp /usr/bin/.znode.XXXXXX)'
-contains "$installer" 'mv -f "$temporary" /usr/bin/znode'
+contains "$installer" 'mv -f "$temporary" "$destination"'
+contains "$installer" 'mv -f "$manager" /usr/bin/znode'
 contains "$manager" '/usr/local/znode.previous/.znode.sha256'
 contains "$manager" "--proto '=https' --tlsv1.2"
 contains "$manager" 'target_version="$1"'
@@ -118,7 +119,7 @@ contains "$manager" 'install_runtime_geodata /usr/local/znode'
 contains "$manager" 'restore_runtime_after_failed_rollback'
 contains "$manager" 'rollback() ('
 contains "$manager" 'acquire_znode_operation_lock || return 1'
-contains "$manager" 'rm /usr/local/znode.previous/ -rf'
+contains "$manager" 'rm /usr/local/znode.previous/ /usr/local/znode.older/ -rf'
 contains "$release_workflow" 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803'
 contains "$release_workflow" 'persist-credentials: false'
 contains "$release_workflow" 'openssl dgst -sha256 "$archive"'
@@ -505,14 +506,16 @@ contains "$installer" 'fetch_release_file "$asset_url" "$archive" mirrors'
 # Two cores: the package's own Rust core, checked before it is used, and the Go
 # core as the way back.
 contains "$installer" '[[ "$(tr -d '"'[:space:]'"' < "$directory/rust/version")" == "v${last_version#v}" ]]'
-contains "$installer" 'upgrade_rust_core "$current_directory" || runtime_status=1'
-contains "$installer" 'bash "$current_directory/rust/engine.sh" arm'
+contains "$installer" 'if ! upgrade_rust_core "$current_directory"; then'
+contains "$installer" 'bash "$staging/rust/engine.sh" try'
+contains "$installer" 'V2Z_TRIED=1 bash "$current_directory/rust/engine.sh" "$step"'
 contains "$manager" '[[ -f "$script" && ! -L "$script" ]]'
 contains "$release_workflow" 'rust/engine.sh'
 for script in "$installer" "$manager"; do
     contains "$script" 'builtin echo "$@" 2>/dev/null || :'
 done
 rust_dir=$(mktemp -d)
+eval "$(extract_function_before "$installer" rust_only_package refuse_rust_only_package | sed '/^# Why the package/,$d')"
 eval "$(extract_function_before "$installer" package_has_rust_core upgrade_rust_core | sed '/^# The Rust core takes over/,$d')"
 last_version=v1.38.0
 package_has_rust_core "$rust_dir" && fail "a package without a Rust core was taken for one"
@@ -524,6 +527,12 @@ echo v1.38.0 > "$rust_dir/rust/version"
 package_has_rust_core "$rust_dir" || fail "the package's own Rust core was refused"
 : > "$rust_dir/rust/v2node"
 package_has_rust_core "$rust_dir" && fail "an empty Rust program was accepted"
+echo x > "$rust_dir/rust/v2node"
+rm "$rust_dir/rust/client"
+package_has_rust_core "$rust_dir" && fail "a two-core package without its client was accepted"
+rm "$rust_dir/rust/v2node-zboard"
+rust_only_package "$rust_dir" || fail "a package with only the Rust core was not recognised"
+package_has_rust_core "$rust_dir" || fail "a package with only the Rust core was refused"
 rm -rf "$rust_dir"
 
 echo 'security_scripts_test: ok'
