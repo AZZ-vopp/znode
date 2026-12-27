@@ -913,6 +913,15 @@ uninstall() {
     stop_znode_service
     remove_terminal_service
     if [[ -d /var/lib/v2node-zboard ]]; then
+        # Firewall rules ZNode made: after a rollback the script in use may be
+        # one that knows nothing about them.
+        local engine_script
+        for engine_script in /var/lib/v2node-zboard/engine.sh /usr/local/znode/rust/engine.sh /usr/local/znode.previous/rust/engine.sh; do
+            if [[ -f "$engine_script" ]] && grep -q '^wall_off()' "$engine_script"; then
+                bash "$engine_script" wall-off || true
+                break
+            fi
+        done
         rust_core remove || true
     fi
     if [[ x"${release}" == x"alpine" ]]; then
@@ -1230,7 +1239,8 @@ show_usage() {
     echo "znode enable       - Bật tự khởi động cùng hệ thống"
     echo "znode disable      - Tắt tự khởi động cùng hệ thống"
     echo "znode log          - Xem nhật ký znode"
-    echo "znode check        - Kiểm tra trang REALITY, cổng node, đồng hồ, ổ đĩa"
+    echo "znode check        - Kiểm tra trang REALITY, cổng node, đồng hồ, ổ đĩa, Facebook/TikTok/..."
+    echo "znode auto         - Xem và bật/tắt các việc tự động: services, geo, firewall, disk"
     echo "znode generate     - Hướng dẫn enrollment Agent qua ZBoard"
     echo "znode update       - Cập nhật znode"
     echo "znode update x.x.x - Cài hoặc rollback tới phiên bản chỉ định (đã xác minh SHA-256)"
@@ -1305,6 +1315,7 @@ if [[ $# > 0 ]]; then
         "update") check_install 0 && update 0 $2 ;;
         "update-geodata") check_install 0 && update_geodata ;;
         "rollback") check_install 0 && rollback 0 ;;
+        "auto") check_install 0 && rust_core auto "${@:2}" ;;
         "engine") check_install 0 && rust_core use "${2:-}" ;;
         "config") config $* ;;
         "generate") generate_config_file ;;
