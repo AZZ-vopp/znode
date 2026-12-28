@@ -259,6 +259,63 @@ migrate_legacy_connection_profile() {
     echo -e "${green}Đã nâng giới hạn kết nối cũ cho luồng video.${plain}"
 }
 
+apt_still_missing() { # leaves the names in apt_missing
+    local p
+    apt_missing=""
+    for p in "$@"; do
+        [[ "$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null)" == *" installed" ]] || apt_missing+="${apt_missing:+ }$p"
+    done
+    [[ -n "$apt_missing" ]]
+}
+
+quiet_apt() { # a silent mirror may not hold the installer up for long
+    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@" 2>&1
+}
+
+# Some providers ship a Debian whose sources.list lacks the main repository:
+# jq then has no libonig, and one such package fails the whole batch. So: all
+# at once, then one by one, then from Debian's own main repository, asked this
+# once (the VPS keeps its own list of repositories).
+install_apt_packages() {
+    local p reason="" started=$SECONDS
+    apt_still_missing "$@" || return 0
+    quiet_apt update -y >/dev/null
+    quiet_apt install -y "$@" >/dev/null
+    apt_still_missing "$@" || return 0
+    for p in $apt_missing; do
+        (( SECONDS - started < 180 )) || break
+        reason=$(quiet_apt install -y "$p" | grep -E '^E: ' | tail -1)
+    done
+    apt_still_missing "$@" || return 0
+    apt_from_debian_main "$@"
+    apt_still_missing "$@" || return 0
+    echo -e "${yellow}apt không cài được: ${apt_missing}${reason:+ (${reason})}. Kiểm tra /etc/apt/sources.list của VPS.${plain}"
+    return 1
+}
+
+apt_from_debian_main() {
+    local codename dir host p signed="" started=$SECONDS
+    [[ x"${release}" == x"debian" ]] || return 0
+    codename=$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")
+    [[ "$codename" =~ ^[a-z]+$ ]] || return 0
+    dir=$(mktemp -d) || return 0
+    chmod 755 "$dir"
+    [[ ! -s /usr/share/keyrings/debian-archive-keyring.gpg ]] || signed="[signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] "
+    local -a only=(-o "Dir::Etc::sourcelist=$dir/main.list" -o Dir::Etc::sourceparts=- -o "Dir::State::lists=$dir/lists")
+    for host in deb.debian.org archive.debian.org; do
+        rm -rf "$dir/lists"
+        mkdir -p "$dir/lists/partial"
+        echo "deb ${signed}http://${host}/debian ${codename} main" >"$dir/main.list"
+        quiet_apt "${only[@]}" update >/dev/null
+        for p in $apt_missing; do
+            (( SECONDS - started < 120 )) || break
+            quiet_apt "${only[@]}" install -y --no-install-recommends "$p" >/dev/null
+        done
+        apt_still_missing "$@" || break
+    done
+    rm -rf "$dir"
+}
+
 # A one-line config can only be reformatted with python3 or jq. This runs
 # before install_base, so a minimal VPS without either used to fail here and
 # its agent config was then reported as a "manual" one.
@@ -269,8 +326,7 @@ install_json_tool() {
     echo "Đang cài jq để đọc config.json..."
     case "${release}" in
         debian|ubuntu)
-            apt-get update -y >/dev/null 2>&1
-            DEBIAN_FRONTEND=noninteractive apt-get install -y jq >/dev/null 2>&1
+            install_apt_packages jq
             ;;
         centos)
             rpm -q epel-release >/dev/null 2>&1 || yum install -y epel-release >/dev/null 2>&1
@@ -765,23 +821,9 @@ fi
 install_base() {
     # Kiểm tra và cài gói theo lô để giảm số lần gọi hệ thống
     need_install_apt() {
-        local packages=("$@")
-        local missing=()
-
-        # Kiểm tra theo lô các gói đã cài
-        local installed_list=$(dpkg-query -W -f='${Package}\n' 2>/dev/null | sort)
-
-        for p in "${packages[@]}"; do
-            if ! echo "$installed_list" | grep -q "^${p}$"; then
-                missing+=("$p")
-            fi
-        done
-
-        if [[ ${#missing[@]} -gt 0 ]]; then
-            echo "Đang cài các gói còn thiếu: ${missing[*]}"
-            apt-get update -y >/dev/null 2>&1
-            DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" >/dev/null 2>&1
-        fi
+        apt_still_missing "$@" || return 0
+        echo "Đang cài các gói còn thiếu: ${apt_missing}"
+        install_apt_packages "$@"
     }
 
     need_install_yum() {
