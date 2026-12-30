@@ -1240,7 +1240,7 @@ show_usage() {
     echo "znode disable      - Tắt tự khởi động cùng hệ thống"
     echo "znode log          - Xem nhật ký znode"
     echo "znode check        - Kiểm tra trang REALITY, cổng node, đồng hồ, ổ đĩa, Facebook/TikTok/..."
-    echo "znode auto         - Xem và bật/tắt các việc tự động: services, geo, firewall, disk, clock"
+    echo "znode auto         - Xem và bật/tắt các việc tự động: services, dns, geo, firewall, disk, clock"
     echo "znode generate     - Hướng dẫn enrollment Agent qua ZBoard"
     echo "znode update       - Cập nhật znode"
     echo "znode update x.x.x - Cài hoặc rollback tới phiên bản chỉ định (đã xác minh SHA-256)"
